@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from spikeinterface.core import NumpyRecording, Templates
 from spikeinterface.sortingcomponents.matching import wobble
 
 
@@ -260,6 +262,68 @@ def test_compute_objective():
     # Assert: check shape and equivalence to expected_objective
     assert objective.shape == (num_templates, chunk_len + num_samples - 1)
     assert np.allclose(objective, expected_objective)
+
+
+@pytest.fixture
+def wobble_inputs():
+    rng = np.random.default_rng(42)
+    traces = rng.standard_normal((64, 3), dtype=np.float32)
+    waveforms = rng.standard_normal((2, 7, 3), dtype=np.float32) * 10
+    recording = NumpyRecording(traces, sampling_frequency=30_000)
+    templates = Templates(waveforms, sampling_frequency=30_000, nbefore=3)
+    return traces, recording, templates
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda", "cuda:0", "cuda:1", "mps", "mps:0"])
+def test_torch_device_accepts_supported_names(wobble_inputs, device):
+    _, recording, templates = wobble_inputs
+    matcher = wobble.WobbleMatch(
+        recording, templates, engine="numpy", torch_device=device, shared_memory=False, parameters={"approx_rank": 2}
+    )
+    assert matcher.torch_device == device
+
+
+@pytest.mark.parametrize("device", ["gpu", "cuda:abc", "cuda:", "cuda:-1", "cuda:01", "tpu", "mps:1"])
+def test_torch_device_rejects_invalid_names(wobble_inputs, device):
+    _, recording, templates = wobble_inputs
+    with pytest.raises(ValueError, match="Invalid torch_device"):
+        wobble.WobbleMatch(recording, templates, torch_device=device, shared_memory=False)
+
+
+@pytest.mark.parametrize("device", [None, "cpu", "cuda", "cuda:0", "cuda:1", "mps", "mps:0"])
+def test_torch_objective_matches_numpy(wobble_inputs, device, monkeypatch):
+    torch = pytest.importorskip("torch")
+    target = torch.device(device or "cpu")
+    if target.type == "cuda" and torch.cuda.device_count() <= (target.index or 0):
+        pytest.skip(f"{device} is unavailable")
+    if target.type == "mps" and not torch.backends.mps.is_available():
+        pytest.skip(f"{device} is unavailable")
+
+    traces, recording, templates = wobble_inputs
+    kwargs = {"shared_memory": False, "parameters": {"approx_rank": 2}}
+    numpy_matcher = wobble.WobbleMatch(recording, templates, engine="numpy", **kwargs)
+    expected = wobble.compute_objective(traces, numpy_matcher.template_data, 2)
+
+    torch_matcher = wobble.WobbleMatch(recording, templates, engine="torch", torch_device=device, **kwargs)
+    torch_matcher._push_to_torch()
+    conv1d = wobble.conv1d
+    devices = []
+
+    def checked_conv1d(traces, weights, **kwargs):
+        assert traces.device == weights.device
+        assert traces.dtype == weights.dtype == torch.float32
+        result = conv1d(traces, weights, **kwargs)
+        assert result.device == traces.device
+        devices.append(result.device)
+        return result
+
+    monkeypatch.setattr(wobble, "conv1d", checked_conv1d)
+    objective = wobble.compute_objective(traces, torch_matcher.template_data, 2, "torch", device)
+    (actual_device,) = devices
+    assert actual_device.type == target.type
+    if target.type == "cuda":
+        assert actual_device.index == (torch.cuda.current_device() if target.index is None else target.index)
+    np.testing.assert_allclose(objective, expected, rtol=2e-5, atol=1e-4)
 
 
 def test_find_strict_peaks_matches_argrelmax():

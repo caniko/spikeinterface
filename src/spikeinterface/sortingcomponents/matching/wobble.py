@@ -1,6 +1,7 @@
 import numpy as np
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
+import re
 
 
 from .base import BaseTemplateMatching, _base_matching_dtype
@@ -53,8 +54,9 @@ class WobbleParameters:
         If True, scale amplitudes of templates to match spikes.
     engine : string in ["numpy", "torch", "auto"]. Default "auto"
         The engine to use for the convolutions
-    torch_device : string in ["cpu", "cuda", None]. Default "cpu"
-        Controls torch device if the torch engine is selected
+    torch_device : str or None, default "cpu"
+        Device for the Torch engine: "cpu", "cuda", "cuda:<index>", "mps", or "mps:0".
+        None uses the current PyTorch default device.
     shared_memory : bool, default True
         If True, the overlaps are stored in shared memory, which is more efficient when
         using numerous cores
@@ -80,7 +82,7 @@ class WobbleParameters:
     scale_max: float = np.inf
     scale_amplitudes: bool = False
     engine: str = "numpy"
-    torch_device: str = "cpu"
+    torch_device: str | None = "cpu"
     shared_memory: bool = True
 
     def __post_init__(self):
@@ -396,8 +398,9 @@ class WobbleMatch(BaseTemplateMatching):
         Parameters for the WobbleMatch algorithm. See WobbleParameters dataclass for more details.
     engine : string in ["numpy", "torch", "auto"]. Default "auto"
             The engine to use for the convolutions
-    torch_device : string in ["cpu", "cuda", None]. Default "cpu"
-            Controls torch device if the torch engine is selected
+    torch_device : str or None, default "cpu"
+        Device for the Torch engine: "cpu", "cuda", "cuda:<index>", "mps", or "mps:0".
+        None uses the current PyTorch default device.
     shared_memory : bool, default True
             If True, the overlaps are stored in shared memory, which is more efficient when
             using numerous cores
@@ -413,6 +416,12 @@ class WobbleMatch(BaseTemplateMatching):
         torch_device="cpu",
         shared_memory=True,
     ):
+
+        if torch_device is not None and (
+            not isinstance(torch_device, str)
+            or re.fullmatch(r"cpu|cuda(?::(?:0|[1-9][0-9]*))?|mps(?::0)?", torch_device) is None
+        ):
+            raise ValueError(f"Invalid torch_device {torch_device!r}; expected cpu, cuda[:index], mps[:0], or None")
 
         BaseTemplateMatching.__init__(self, recording, templates, return_output=return_output)
 
@@ -432,7 +441,6 @@ class WobbleMatch(BaseTemplateMatching):
                 assert HAVE_TORCH, "please install torch to use the torch engine"
             self.engine = engine
 
-        assert torch_device in ["cuda", "cpu", None]
         self.torch_device = torch_device
 
         template_meta = TemplateMetadata.from_parameters_and_templates(params, templates_array)
@@ -494,14 +502,14 @@ class WobbleMatch(BaseTemplateMatching):
         self.margin = 300  # To ensure equivalence with spike-psvae version of the algorithm
 
     def clean(self):
-        if self.shared_memory and self.shm is not None:
+        if getattr(self, "shm", None) is not None:
             self.template_meta = None
             self.shm.close()
             self.shm.unlink()
             self.shm = None
 
     def __del__(self):
-        if self.shared_memory and self.shm is not None:
+        if getattr(self, "shm", None) is not None:
             self.template_meta = None
             self.shm.close()
             self.shm = None
@@ -509,10 +517,11 @@ class WobbleMatch(BaseTemplateMatching):
     def _push_to_torch(self):
         if self.engine == "torch":
             temporal, singular, spatial, temporal_jittered = self.template_data.compressed_templates
-            spatial = torch.as_tensor(spatial, device=self.torch_device)
-            singular = torch.as_tensor(singular, device=self.torch_device)
-            temporal = torch.as_tensor(temporal.copy(), device=self.torch_device).swapaxes(0, 1)
-            temporal = torch.flip(temporal, (2,))
+            spatial = torch.as_tensor(spatial, dtype=torch.float32, device=self.torch_device)
+            singular = torch.as_tensor(singular, dtype=torch.float32, device=self.torch_device)
+            # conv1d uses correlation. Undo the NumPy engine's kernel flip before
+            # conversion so Torch never sees the flipped view's negative stride.
+            temporal = torch.as_tensor(temporal.swapaxes(0, 1)[..., ::-1], dtype=torch.float32, device=self.torch_device)
             self.template_data.compressed_templates = (temporal, singular, spatial, temporal_jittered)
         self.is_pushed = True
 
@@ -1052,7 +1061,7 @@ def compute_objective(traces, template_data, approx_rank, engine="numpy", torch_
         num_channels = traces.shape[1]
         blank = np.zeros((nt, num_channels), dtype=np.float32)
         traces = np.vstack((blank, traces, blank))
-        torch_traces = torch.as_tensor(traces.T[None, :, :], device=torch_device)
+        torch_traces = torch.as_tensor(traces.T[None, :, :], dtype=torch.float32, device=torch_device)
         num_templates, num_channels = temporal.shape[0], temporal.shape[1]
         num_timesteps = torch_traces.shape[2]
         spatially_filtered_data = torch.matmul(spatial, torch_traces)
