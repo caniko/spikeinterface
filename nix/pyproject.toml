@@ -5,25 +5,49 @@ requires-python = "==3.13.*"
 dependencies = ["spikeinterface"]
 
 [project.optional-dependencies]
-lupin = ["spikeinterface[lupin]"]
+# The backend extras supply Torch; Intel macOS uses the native Nix build.
+lupin = ["scipy", "numba", "scikit-learn"]
 nwb = ["pynwb>=2.6.0", "h5py", "remfile"]
+spykingcircus2 = ["spikeinterface[spykingcircus2,sorters_internal]"]
+tridesclous2 = ["spikeinterface[sorters_internal]"]
+simple = ["spikeinterface[sorters_internal]"]
+mountainsort5 = ["mountainsort5"]
+kilosort4 = ["kilosort>=4.1.1"]
+vanillasort = ["vanillasort>=0.2.2"]
+# DARTsort has its own Torch-dependent stack; RT-Sort has no PyPI distribution.
 # Selects the branch with no Torch in uv2nix's conflict resolver.
 base = ["spikeinterface"]
-cpu = ["torch"]
-amd = ["torch", "triton-rocm"]
-nvidia = ["torch"]
+cpu = ["torch; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
+amd = ["torch; sys_platform == 'linux'", "triton-rocm; sys_platform == 'linux'"]
+nvidia = ["torch; sys_platform == 'linux'"]
+mps = ["torch; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+# Nix supplies the native Torch build on Intel macOS; uv locks its runtime dependencies.
+intel-torch-runtime = ["filelock", "fsspec", "jinja2", "networkx", "setuptools", "sympy", "typing-extensions"]
 
 [tool.uv]
 package = false
-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
-conflicts = [[{ extra = "base" }, { extra = "cpu" }, { extra = "amd" }, { extra = "nvidia" }]]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+# Keep the sorters on Intel macOS; Nix supplies their Torch dependency there.
+override-dependencies = [
+    { package = { name = "kilosort" }, dependencies = ["torch>=2.1.0; sys_platform != 'darwin' or platform_machine != 'x86_64'"] },
+    { package = { name = "vanillasort" }, dependencies = ["torch>=2.7; sys_platform != 'darwin' or platform_machine != 'x86_64'"] },
+]
+constraint-dependencies = [
+    # 0.62.1 is the last numba release with Intel macOS wheels.
+    "numba<=0.62.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+conflicts = [[{ extra = "base" }, { extra = "cpu" }, { extra = "amd" }, { extra = "nvidia" }, { extra = "mps" }]]
 
 [tool.uv.sources]
 spikeinterface = { path = "..", editable = false }
 torch = [
-    { index = "pytorch-cpu", extra = "cpu" },
-    { index = "pytorch-rocm", extra = "amd" },
-    { index = "pytorch-cu128", extra = "nvidia" },
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-rocm", extra = "amd", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu128", extra = "nvidia", marker = "sys_platform == 'linux'" },
 ]
 triton-rocm = [{ index = "pytorch-rocm", extra = "amd" }]
 

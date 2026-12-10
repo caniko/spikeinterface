@@ -20,6 +20,8 @@ def smoke_sort(device, motion):
         assert torch.version.hip or torch.version.cuda
         assert torch.arange(4, device=device).square().tolist() == [0, 1, 4, 9]
         print(f"{torch.cuda.get_device_properties(0)}; HIP={torch.version.hip}; CUDA={torch.version.cuda}")
+    elif device == "mps":
+        assert torch.backends.mps.is_available(), "MPS is unavailable in this PyTorch build or on this host"
     else:
         assert torch.version.cuda is None and torch.version.hip is None
 
@@ -63,14 +65,18 @@ def smoke_sort(device, motion):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("cpu", "cuda", "nvidia-offline"))
+    devices = ("cpu", "cuda", "mps")
+    parser.add_argument("mode", nargs="?", choices=(*devices, "nvidia-offline"))
+    parser.add_argument("--device", choices=devices)
     parser.add_argument("--motion", action="store_true", help="enable Lupin's DREDGE motion correction")
     args = parser.parse_args()
+    if (args.mode is None) == (args.device is None):
+        parser.error("specify either a positional mode or --device")
     assert LupinSorter.is_installed()
     print(f"SpikeInterface {si.__version__}; PyTorch {torch.__version__}; LupinSorter.is_installed() = True")
     if args.mode == "nvidia-offline":
         if args.motion:
-            parser.error("--motion requires cpu or cuda")
+            parser.error("--motion cannot be used with nvidia-offline")
         for module in ("scipy", "numba", "sklearn"):
             print(f"{module} {importlib.import_module(module).__version__}")
         assert torch.version.cuda and torch.version.hip is None
@@ -80,7 +86,7 @@ def main():
         assert not torch.cuda.is_available()
         print(f"CUDA {torch.version.cuda}; torch.cuda.is_available() = False")
     else:
-        smoke_sort(args.mode, args.motion)
+        smoke_sort(args.device or args.mode, args.motion)
 
 
 if __name__ == "__main__":
